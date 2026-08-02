@@ -2006,17 +2006,37 @@ fn without_dominant_page_backgrounds(rects: &[(f32, f32, f32, f32)]) -> Vec<(f32
 /// holding at most a single numeric data label each. Bar charts drawn as
 /// filled rects otherwise read as cell rects and grid their axis labels
 /// into a phantom table. The mirrored check catches horizontal bar charts.
+/// Above this many rects in a cluster, the O(n²)-per-anchor cost inside
+/// `bar_family` below (itself run once per anchor, so effectively O(n³))
+/// becomes prohibitively expensive — a single dense form/checkbox-grid page
+/// (hundreds of touching rects clustered by `cluster_rects`) was measured
+/// taking tens of seconds here alone. No real bar chart has this many bars,
+/// so treating oversized clusters as "not chart-like" costs no detections
+/// against realistic PDFs while keeping worst-case cost bounded. Mirrors
+/// `MAX_CLUSTER_RECTS` above.
+const MAX_CHART_CLUSTER_RECTS: usize = 300;
+
 fn is_chart_bar_cluster(
     items: &[TextItem],
     group_rects: &[(f32, f32, f32, f32)],
     page: u32,
 ) -> bool {
+    if group_rects.len() > MAX_CHART_CLUSTER_RECTS {
+        return false;
+    }
+
+    // Hoisted out of `numeric_or_empty` so the `it.page == page` filter runs
+    // once per call to `is_chart_bar_cluster` instead of once per rect
+    // checked (every anchor's family can call `numeric_or_empty` for each of
+    // its members).
+    let page_items: Vec<&TextItem> = items.iter().filter(|it| it.page == page).collect();
+
     let numeric_or_empty = |(rx, ry, rw, rh): (f32, f32, f32, f32)| {
-        let inside: Vec<&TextItem> = items
+        let inside: Vec<&&TextItem> = page_items
             .iter()
             .filter(|it| {
                 let cx = it.x + it.width / 2.0;
-                it.page == page && cx >= rx && cx <= rx + rw && it.y >= ry && it.y <= ry + rh
+                cx >= rx && cx <= rx + rw && it.y >= ry && it.y <= ry + rh
             })
             .collect();
         // Any number of numeric data labels is chart-like; a single run of
@@ -4666,6 +4686,33 @@ mod tests {
             table.rows.len() <= 8,
             "table should have at most ~7 rows from group 1, got {}",
             table.rows.len()
+        );
+    }
+
+    #[test]
+    fn is_chart_bar_cluster_bails_out_above_max_size() {
+        // A cluster larger than MAX_CHART_CLUSTER_RECTS must short-circuit
+        // to `false` instead of running bar_family's O(n^3) checks — this is
+        // the pathological case a dense form/checkbox-grid page hits (a real
+        // fixture measured 43s before this guard, ~4.5s after). Regression
+        // guard for the perf fix, independent of the exact heuristic result.
+        let oversized: Vec<(f32, f32, f32, f32)> = (0..MAX_CHART_CLUSTER_RECTS + 1)
+            .map(|i| (i as f32 * 12.0, 0.0, 10.0, 20.0))
+            .collect();
+        let items: Vec<TextItem> = Vec::new();
+
+        let start = std::time::Instant::now();
+        let result = is_chart_bar_cluster(&items, &oversized, 1);
+        let elapsed = start.elapsed();
+
+        assert!(
+            !result,
+            "oversized cluster must not be classified as a chart"
+        );
+        assert!(
+            elapsed.as_millis() < 100,
+            "oversized cluster should bail out immediately, took {:?}",
+            elapsed
         );
     }
 }
