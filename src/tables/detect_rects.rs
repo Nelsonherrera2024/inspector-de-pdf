@@ -2006,17 +2006,42 @@ fn without_dominant_page_backgrounds(rects: &[(f32, f32, f32, f32)]) -> Vec<(f32
 /// holding at most a single numeric data label each. Bar charts drawn as
 /// filled rects otherwise read as cell rects and grid their axis labels
 /// into a phantom table. The mirrored check catches horizontal bar charts.
+/// Above this many rects in a cluster, the O(n²)-per-anchor cost inside
+/// `bar_family` below (itself run once per anchor, so effectively O(n³))
+/// becomes prohibitively expensive. Measured on a real fixture
+/// (`tests/fixtures/bits_pilani_feedback.pdf`, a dense feedback-form PDF):
+/// the pathological clusters there run ~2000-2008 rects (against
+/// `MAX_CLUSTER_RECTS` above), while legitimate chart-shaped clusters in
+/// this crate's fixtures top out far lower. 500 is set with deliberate
+/// headroom above realistic multi-series/stacked bar charts — which can
+/// legitimately have more bars than a simple chart — while staying an order
+/// of magnitude below the pathological range, so worst-case cost stays
+/// bounded (verified: this fixture drops from 43s to ~5s) without silently
+/// misclassifying charts that are merely "large," only ones that are
+/// implausibly so.
+const MAX_CHART_CLUSTER_RECTS: usize = 500;
+
 fn is_chart_bar_cluster(
     items: &[TextItem],
     group_rects: &[(f32, f32, f32, f32)],
     page: u32,
 ) -> bool {
+    if group_rects.len() > MAX_CHART_CLUSTER_RECTS {
+        return false;
+    }
+
+    // Hoisted out of `numeric_or_empty` so the `it.page == page` filter runs
+    // once per call to `is_chart_bar_cluster` instead of once per rect
+    // checked (every anchor's family can call `numeric_or_empty` for each of
+    // its members).
+    let page_items: Vec<&TextItem> = items.iter().filter(|it| it.page == page).collect();
+
     let numeric_or_empty = |(rx, ry, rw, rh): (f32, f32, f32, f32)| {
-        let inside: Vec<&TextItem> = items
+        let inside: Vec<&&TextItem> = page_items
             .iter()
             .filter(|it| {
                 let cx = it.x + it.width / 2.0;
-                it.page == page && cx >= rx && cx <= rx + rw && it.y >= ry && it.y <= ry + rh
+                cx >= rx && cx <= rx + rw && it.y >= ry && it.y <= ry + rh
             })
             .collect();
         // Any number of numeric data labels is chart-like; a single run of
@@ -4666,6 +4691,67 @@ mod tests {
             table.rows.len() <= 8,
             "table should have at most ~7 rows from group 1, got {}",
             table.rows.len()
+        );
+    }
+
+    /// Builds `n` vertical bars shaped to satisfy every check in
+    /// `bar_family` (spaced apart past the touching-gap threshold, strictly
+    /// increasing heights so no two bars pair up within tolerance, and one
+    /// numeric data-label item per bar) — a genuinely chart-like cluster,
+    /// not just "many rects". Used to prove the oversized-cluster bailout
+    /// test actually exercises the bailout, rather than incidentally
+    /// passing for an unrelated reason (touching rects, degenerate
+    /// geometry, or `numeric_or_empty` vacuously passing on no items).
+    #[allow(clippy::type_complexity)]
+    fn chart_shaped_cluster(n: usize) -> (Vec<TextItem>, Vec<(f32, f32, f32, f32)>) {
+        let bw = 10.0;
+        let mut rects = Vec::with_capacity(n);
+        let mut items = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = i as f32 * (bw * 2.0); // gap = bw, well past the bw*0.5 touching threshold
+            let height = 20.0 + i as f32 * 5.0; // strictly increasing: no two bars match within tolerance 3
+            rects.push((x, 0.0, bw, height));
+            items.push(make_item("5", x + 1.0, 5.0, 6.0)); // numeric data label inside the bar
+        }
+        (items, rects)
+    }
+
+    #[test]
+    fn is_chart_bar_cluster_detects_genuine_chart_below_cap() {
+        // Sanity check that `chart_shaped_cluster` actually produces a
+        // chart-shaped cluster per `bar_family`'s own rules, at a size well
+        // under MAX_CHART_CLUSTER_RECTS — establishes that the `false`
+        // result in the oversized test below can only come from the size
+        // bailout, not from this shape failing on its own merits.
+        let (items, rects) = chart_shaped_cluster(10);
+        assert!(
+            is_chart_bar_cluster(&items, &rects, 1),
+            "a spaced, varied-height, labeled bar cluster should be chart-like"
+        );
+    }
+
+    #[test]
+    fn is_chart_bar_cluster_bails_out_above_max_size() {
+        // A cluster larger than MAX_CHART_CLUSTER_RECTS must short-circuit
+        // to `false` instead of running bar_family's O(n^3) checks — this is
+        // the pathological case a dense form/checkbox-grid page hits (a real
+        // fixture measured 43s before this guard, ~4.5s after). Uses the
+        // same genuinely chart-shaped geometry the sibling test above
+        // proves triggers `true` below the cap, so this test can only pass
+        // because of the size bailout — not because the shape happens to
+        // fail some other check first.
+        let (items, oversized) = chart_shaped_cluster(MAX_CHART_CLUSTER_RECTS + 1);
+
+        // Correctness only — no wall-clock assertion here, since CI
+        // scheduler contention can make timing flaky even when the bailout
+        // fires immediately. The perf claim itself is verified separately
+        // (manual before/after timing against a real fixture, see the perf
+        // fix commit message).
+        let result = is_chart_bar_cluster(&items, &oversized, 1);
+
+        assert!(
+            !result,
+            "oversized cluster must not be classified as a chart"
         );
     }
 }
